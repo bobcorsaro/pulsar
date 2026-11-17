@@ -4089,25 +4089,11 @@ public class ServiceConfiguration implements PulsarConfiguration {
                     + "subscription's backlog to expose in Prometheus, e.g. 0.5,0.9,0.99.\n"
                     + " For each quantile the broker reads one entry per subscription per backlog age refresh, "
                     + "so keep the list short.\n"
-                    + " The cost of a read grows with the quantile's rank from the oldest entry: high quantiles "
-                    + "such as 0.99 or 0.9 are cheap, while low ones such as 0.5 or 0.1 walk further through the "
-                    + "subscription's individually acknowledged ranges while holding the cursor read lock, which "
-                    + "can delay acknowledgements when a backlog has very many such ranges. Prefer high quantiles, "
-                    + "and check the effect on a busy broker before adding low ones.\n"
                     + " Requires exposeSubscriptionBacklogAgeInPrometheus=true and "
                     + "preciseTimeBasedBacklogQuotaCheck=true. The quantiles are over entries, "
                     + "so a batched entry counts once. Default is empty (disabled)."
     )
     private List<Double> subscriptionBacklogAgeQuantiles = new ArrayList<>();
-
-    @FieldContext(
-            category = CATEGORY_METRICS,
-            doc = "Subscriptions with more individually acknowledged ranges than this are skipped when reading "
-                    + "the backlog age quantiles, because finding an entry walks those ranges while holding the "
-                    + "cursor read lock. A skipped subscription has no quantile series until its range count "
-                    + "drops below the limit. A value of 0 or less means no limit. Default is 50000."
-    )
-    private int subscriptionBacklogAgeQuantilesMaxIndividualAckRanges = 50_000;
 
     @FieldContext(
             category = CATEGORY_METRICS,

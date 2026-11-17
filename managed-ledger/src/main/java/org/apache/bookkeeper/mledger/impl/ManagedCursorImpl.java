@@ -2399,7 +2399,7 @@ public class ManagedCursorImpl implements ManagedCursor {
      * acknowledgment that moves the mark-delete position over deleted ranges in between could make the result
      * skip entries that were never acknowledged.
      */
-    Position getPositionAfterMarkDelete(Position markDeletePosition, long n,
+    private Position getPositionAfterMarkDelete(Position markDeletePosition, long n,
             IndividualDeletedEntries deletedEntries) {
         long numDeletedEntries = deletedEntries == IndividualDeletedEntries.Exclude
                 ? getNumIndividualDeletedEntriesToSkip(markDeletePosition, n) : 0;
