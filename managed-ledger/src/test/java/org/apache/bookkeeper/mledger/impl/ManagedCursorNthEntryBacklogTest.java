@@ -293,6 +293,103 @@ public class ManagedCursorNthEntryBacklogTest extends MockedBookKeeperTestCase {
         printStats("ACK-BENCH contended ack", contended);
     }
 
+    /**
+     * Times the lookup for several quantiles while the backlog is fragmented into 25k, 100k and 200k individual ack
+     * ranges spread evenly over it. The ledger is built once and fragmented in stages. Prints timings rather than
+     * asserting on them, since the numbers depend on the machine.
+     */
+    @Test(timeOut = 3600000)
+    void measureNthEntryCostAtHighFragmentation() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        // Keep persisting the ack state cheap. The in-memory ranges, which the lookup walks, are not affected.
+        config.setMaxUnackedRangesToPersist(100);
+        config.setMaxUnackedRangesToPersistInMetadataStore(50);
+        ManagedLedger ledger = factory.open("prop/ns/persistent/nthEntryFragmentation", config);
+        ManagedCursor cursor = ledger.openCursor("c1");
+
+        int total = 400_000;
+        Position[] added = new Position[total];
+        Semaphore inFlight = new Semaphore(1000);
+        CountDownLatch latch = new CountDownLatch(total);
+        long addStart = System.nanoTime();
+        for (int i = 0; i < total; i++) {
+            final int idx = i;
+            inFlight.acquire();
+            ledger.asyncAddEntry(new byte[16], new AddEntryCallback() {
+                @Override
+                public void addComplete(Position position, ByteBuf entryData, Object ctx) {
+                    added[idx] = position;
+                    inFlight.release();
+                    latch.countDown();
+                }
+
+                @Override
+                public void addFailed(ManagedLedgerException exception, Object ctx) {
+                    inFlight.release();
+                    latch.countDown();
+                }
+            }, null);
+            if (i % 50_000 == 0) {
+                System.out.printf("FRAG-BENCH added %d entries so far, %d s%n", i,
+                        (System.nanoTime() - addStart) / 1_000_000_000L);
+            }
+        }
+        assertTrue(latch.await(3000, TimeUnit.SECONDS));
+        System.out.printf("FRAG-BENCH added %d entries in %d s%n", total,
+                (System.nanoTime() - addStart) / 1_000_000_000L);
+
+        ManagedCursorImpl impl = (ManagedCursorImpl) cursor;
+        // Candidate k acks entry 2 * (k + 1), so each acked entry sits between two unacked ones and forms its own
+        // range. Stage 1 acks every 8th candidate (25k ranges), stage 2 every 2nd (100k), stage 3 all (200k).
+        int candidates = total / 2 - 1;
+        int[] strides = {8, 2, 1};
+        for (int stage = 0; stage < strides.length; stage++) {
+            final int currentStage = stage;
+            List<Position> batch = new ArrayList<>();
+            for (int k = 0; k < candidates; k++) {
+                // Stage 0 acks k % 8 == 0 (~25k ranges). Stage 1 adds the other even k (~100k in total). Stage 2
+                // adds the odd k (~200k in total).
+                boolean acksNow = currentStage == 0 ? k % 8 == 0
+                        : currentStage == 1 ? (k % 2 == 0 && k % 8 != 0) : k % 2 == 1;
+                if (acksNow) {
+                    batch.add(added[2 * (k + 1)]);
+                    if (batch.size() == 2000) {
+                        cursor.delete(batch);
+                        batch.clear();
+                    }
+                }
+            }
+            if (!batch.isEmpty()) {
+                cursor.delete(batch);
+            }
+            long backlog = cursor.getNumberOfEntriesInBacklog(true);
+            int ranges = impl.getTotalNonContiguousDeletedMessagesRange();
+            System.out.printf("FRAG-BENCH stage=%d backlog=%d ackRanges=%d%n", currentStage, backlog, ranges);
+
+            double[] quantiles = {0.99, 0.9, 0.5, 0.1, 0.0};
+            for (double q : quantiles) {
+                long n = Math.max(1, (long) Math.ceil(backlog * (1 - q) - 1e-9));
+                long firstStart = System.nanoTime();
+                release(cursor.getNthEntry((int) n, IndividualDeletedEntries.Exclude));
+                double firstMs = (System.nanoTime() - firstStart) / 1e6;
+                int reps = 5;
+                long[] times = new long[reps];
+                for (int r = 0; r < reps; r++) {
+                    long t = System.nanoTime();
+                    release(cursor.getNthEntry((int) n, IndividualDeletedEntries.Exclude));
+                    times[r] = System.nanoTime() - t;
+                }
+                Arrays.sort(times);
+                long walkStart = System.nanoTime();
+                impl.getNumIndividualDeletedEntriesToSkip(impl.getMarkDeletedPosition(), n);
+                double walkMs = (System.nanoTime() - walkStart) / 1e6;
+                System.out.printf("FRAG-BENCH ranges=%d q=%.2f rank=%d firstMs=%.3f medianMs=%.3f maxMs=%.3f "
+                                + "walkMs=%.3f%n", ranges, q, n, firstMs, times[reps / 2] / 1e6,
+                        times[reps - 1] / 1e6, walkMs);
+            }
+        }
+    }
+
     private static void printStats(String label, long[] nanos) {
         long[] sorted = nanos.clone();
         Arrays.sort(sorted);
